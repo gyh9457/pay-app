@@ -31,3 +31,6 @@ categories.json
 history.json
 /demo.mp4
 /3199_1795183757.mp4
+
+# Local Pi project overrides (machine-local, never committed)
+.pi/
