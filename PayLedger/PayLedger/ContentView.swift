@@ -84,23 +84,21 @@ struct ContentView: View {
                     } else if store.expenses.isEmpty {
                         Text("暂无记录，点下方「记一笔」开始。")
                             .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.expenses.reversed()) { expense in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(categoryStore.primaryName(for: expense.categoryID))
-                                    if let sub = categoryStore.subcategoryName(
-                                        primaryID: expense.categoryID,
-                                        subcategoryID: expense.subcategoryID) {
-                                        Text(sub).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Text(Currency.format(expense.amountCents))
-                                    .foregroundStyle(.green)
+                    }
+                }
+                if !paused {
+                    // One section per recorded day, newest day first. Rows keep
+                    // tap-to-edit and swipe actions. A day covered by the opening
+                    // balance stays listed — the records are kept in the ledger —
+                    // but is labelled instead of subtotalled, because those
+                    // records are excluded from every summary and bill.
+                    ForEach(homeDays) { day in
+                        Section {
+                            ForEach(day.expenses) { expense in
+                                homeRow(expense, covered: day.isCovered)
                             }
-                            .modifier(ExpenseRowActions(expense: expense, store: store,
-                                                        categoryStore: categoryStore))
+                        } header: {
+                            homeDayHeader(day, now: now)
                         }
                     }
                 }
@@ -154,6 +152,77 @@ struct ContentView: View {
 
     private func summaryRow(_ title: String, interval: DateInterval?) -> some View {
         summaryContent(title, interval: interval)
+    }
+
+    /// The home list's day groups. Every ledger record is listed, including the
+    /// ones an opening balance already covers; grouping never filters records.
+    private var homeDays: [LedgerStats.HomeDay] {
+        LedgerStats.homeDays(store.expenses, history: historyStore.snapshot)
+    }
+
+    private func homeRow(_ expense: Expense, covered: Bool) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(categoryStore.primaryName(for: expense.categoryID))
+                if let sub = categoryStore.subcategoryName(
+                    primaryID: expense.categoryID,
+                    subcategoryID: expense.subcategoryID) {
+                    Text(sub).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text(Currency.format(expense.amountCents))
+                .foregroundStyle(.green)
+        }
+        .opacity(covered ? 0.45 : 1)
+        .modifier(ExpenseRowActions(expense: expense, store: store,
+                                    categoryStore: categoryStore))
+    }
+
+    /// A day header: the recorded date, its weekday, a 今天 tag, and either the
+    /// day's per-record subtotal or the covered-period label. The subtotal is
+    /// per-record only, the same basis as the 今天 summary above.
+    @ViewBuilder
+    private func homeDayHeader(_ day: LedgerStats.HomeDay, now: Date) -> some View {
+        HStack(spacing: 6) {
+            Text(String(format: "%d月%d日", day.day.month, day.day.day))
+                .fontWeight(.semibold)
+            Text(weekdayLabel(for: day.date))
+            if day.day.tuple == ConsumptionDay.from(now, calendar: LedgerStats.calendar).tuple {
+                Text("今天")
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.blue)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .accessibilityIdentifier("homeDayToday-\(day.dayKey)")
+            }
+            Spacer()
+            if day.isCovered {
+                Text("已计入期初累计")
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("homeDayCovered-\(day.dayKey)")
+            } else if let total = LedgerStats.sumCents(day.expenses) {
+                Text(Currency.format(total))
+                    .foregroundStyle(.green)
+                    .accessibilityIdentifier("homeDayTotal-\(day.dayKey)")
+            } else {
+                // Never present an overflowed value as a real subtotal.
+                Text("金额超出汇总范围")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .font(.caption)
+        .textCase(nil)
+    }
+
+    /// Weekday label for a recorded day, derived from that day's own date in the
+    /// ledger calendar so it can never disagree with the grouping.
+    private func weekdayLabel(for date: Date) -> String {
+        let symbols = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let index = LedgerStats.calendar.component(.weekday, from: date) - 1
+        return symbols.indices.contains(index) ? symbols[index] : ""
     }
 
     @ViewBuilder

@@ -83,15 +83,78 @@ final class PayLedgerUITests: XCTestCase {
         november.tap()
         assertBillOrder(expected)
 
-        // Simulate a later save with an earlier consumption date.
+        // Simulate a later save with an earlier consumption date. The home
+        // list groups by consumption day (newest day first, reverse entry
+        // order inside a day), so the 11-19 record sits below the 11-20 group;
+        // bills keep reverse entry order across the whole interval.
         app.terminate()
         app.launchEnvironment["PAYLEDGER_TEST_NOW"] = "2026-11-19T10:00:00"
         app.launch()
         save("45.67", in: app)
-        assertHomeOrder(["45.67"] + expected)
+        assertHomeOrder(expected + ["45.67"])
         openBill("本周", in: app)
         tapCell(with: "食品酒水", in: app)
         assertBillOrder(["45.67"] + expected)
+    }
+
+    /// 首页逐笔支出按消费日期分组：日期组按日期倒序、组内按录入倒序，组头
+    /// 显示日期、星期和当日小计，今天组带「今天」标记。保存期初累计后，
+    /// 覆盖时段的日期组保留逐笔记录，但组头标注「已计入期初累计」而不显示
+    /// 小计；未覆盖的组不受影响。
+    func testHomeExpensesGroupByDayWithTodayTagAndCoveredLabel() {
+        let ledger = "uitest-\(UUID().uuidString).json"
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "PAYLEDGER_TEST_LEDGER": ledger,
+            "PAYLEDGER_TEST_NOW": "2026-11-18T10:00:00" // Wednesday
+        ]
+        app.launch()
+
+        save("12.34", in: app) // 今天 11-18
+        XCTAssertTrue(app.staticTexts["11月18日"].waitForExistence(timeout: 5), "组头显示日期")
+        XCTAssertTrue(app.staticTexts["周三"].exists, "组头显示星期")
+        XCTAssertTrue(app.staticTexts["homeDayToday-2026-11-18"].exists, "今天的组带「今天」标记")
+        XCTAssertEqual(app.staticTexts["homeDayTotal-2026-11-18"].label, "12.34", "组头显示当日小计")
+
+        // 推进一天到 11-19 再记一笔：11-19 组成为「今天」，两组按日期倒序。
+        let advanceClock = app.buttons["测试：推进一天"]
+        XCTAssertTrue(advanceClock.waitForExistence(timeout: 5))
+        advanceClock.tap()
+        save("23.45", in: app) // 今天 11-19
+
+        XCTAssertTrue(app.staticTexts["homeDayToday-2026-11-19"].waitForExistence(timeout: 5),
+                      "推进后 11-19 组带「今天」标记")
+        XCTAssertFalse(app.staticTexts["homeDayToday-2026-11-18"].exists, "11-18 不再是今天")
+        XCTAssertEqual(app.staticTexts["homeDayTotal-2026-11-19"].label, "23.45")
+        XCTAssertEqual(app.staticTexts["homeDayTotal-2026-11-18"].label, "12.34")
+        XCTAssertLessThan(app.staticTexts["11月19日"].frame.minY,
+                          app.staticTexts["11月18日"].frame.minY,
+                          "日期组按日期倒序：11-19 在 11-18 上方")
+
+        // 保存期初累计，截止 11-18：11-18 组整日被覆盖，保留记录但组头标注、
+        // 不显示小计；11-19 组不受影响。
+        app.buttons["manageHistory"].tap()
+        let openingField = app.textFields["historyOpeningAmount"]
+        XCTAssertTrue(openingField.waitForExistence(timeout: 5))
+        openingField.tap()
+        openingField.typeText("50.00")
+        let cutoffField = app.textFields["historyCutoffDate"]
+        cutoffField.tap()
+        cutoffField.typeText("2026-11-18")
+        app.buttons["saveHistoryOpening"].tap()
+        app.buttons["完成"].tap()
+
+        XCTAssertTrue(app.staticTexts["homeDayCovered-2026-11-18"].waitForExistence(timeout: 5),
+                      "覆盖时段的日期组标注「已计入期初累计」")
+        XCTAssertFalse(app.staticTexts["homeDayTotal-2026-11-18"].exists,
+                       "覆盖时段的组不显示当日小计")
+        XCTAssertEqual(app.staticTexts["homeDayTotal-2026-11-19"].label, "23.45",
+                       "未覆盖的组照旧显示小计")
+        XCTAssertTrue(app.staticTexts["homeDayToday-2026-11-19"].exists,
+                      "今天标记与覆盖标注互不影响")
+        assertPersistedRow(category: "食品酒水", amount: "12.34", in: app)
+        assertPersistedRow(category: "食品酒水", amount: "23.45", in: app)
+        assertSummary("今天", is: "23.45", in: app) // 期初累计只影响 11-18
     }
 
     func testExampleExpenseIsVisibleAfterSaveAndAfterRelaunch() {

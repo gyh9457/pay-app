@@ -2725,6 +2725,154 @@ final class PayLedgerTests: XCTestCase {
     }
 }
 
+// MARK: - Home list: per-day groups (example amounts only)
+
+extension PayLedgerTests {
+    /// The home list groups every ledger record by its recorded consumption
+    /// day: newest day first, records inside a day in reverse entry order. A
+    /// later entry on an earlier day lands in that earlier day's group instead
+    /// of jumping to the top of the list.
+    func testHomeDaysGroupByRecordedDayNewestFirstWithReverseEntryOrderInside() {
+        let expenses = [
+            Expense(amountCents: 2345, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 8),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20)),
+            Expense(amountCents: 500, categoryID: "transport", date: exampleDate(2026, 11, 18, hour: 9),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 18)),
+            Expense(amountCents: 1234, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 12),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20)),
+            // Entered last, on the day before: it belongs to 11-19, below 11-20.
+            Expense(amountCents: 800, categoryID: "transport", date: exampleDate(2026, 11, 19, hour: 10),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 19)),
+        ]
+
+        let days = LedgerStats.homeDays(expenses, history: HistorySnapshot())
+
+        XCTAssertEqual(days.map(\.dayKey), ["2026-11-20", "2026-11-19", "2026-11-18"])
+        XCTAssertEqual(days[0].expenses.map(\.amountCents), [1234, 2345])
+        XCTAssertEqual(days[1].expenses.map(\.amountCents), [800])
+        XCTAssertEqual(days[2].expenses.map(\.amountCents), [500])
+        // Grouping never filters: every ledger record is still listed once.
+        XCTAssertEqual(days.flatMap(\.expenses).map(\.id),
+                       [expenses[2].id, expenses[0].id, expenses[3].id, expenses[1].id])
+        // Without an opening balance no day is covered.
+        XCTAssertEqual(days.map(\.isCovered), [false, false, false])
+        // The header subtotal is per-record only, the same basis as the home
+        // summaries, so the 11-20 header equals that day's 「今天」 total.
+        XCTAssertEqual(LedgerStats.sumCents(days[0].expenses), 3579)
+        // The header date is the recorded day itself in the ledger calendar.
+        let parts = LedgerStats.calendar.dateComponents([.year, .month, .day], from: days[0].date)
+        XCTAssertEqual([parts.year, parts.month, parts.day], [2026, 11, 20])
+    }
+
+    /// Inside a day the order is reverse entry order, not time-of-day order:
+    /// the ledger position is the only thing the grouping reads, so an edited
+    /// record keeps its place in the day.
+    func testHomeDayOrderInsideADayFollowsEntryPositionNotTimestamp() {
+        let first = Expense(amountCents: 100, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 21),
+                            consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20))
+        let second = Expense(amountCents: 200, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 8),
+                             consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20))
+        let third = Expense(amountCents: 300, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 12),
+                            consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20))
+
+        let days = LedgerStats.homeDays([first, second, third], history: HistorySnapshot())
+
+        XCTAssertEqual(days.count, 1)
+        XCTAssertEqual(days[0].expenses.map(\.id), [third.id, second.id, first.id])
+    }
+
+    /// Grouping reads the stored consumption day, never the timestamp re-read
+    /// in the current zone, so a restart in another time zone cannot move a
+    /// record into another day group or flip the group order.
+    func testHomeDaysGroupByStoredConsumptionDayAcrossTimeZones() {
+        // Entered at 00:30 on 11-16 in UTC+8: under UTC the instant reads 11-15.
+        let nextDay = Expense(amountCents: 200, categoryID: "transport",
+                              date: instant(2026, 11, 16, 0, 30, zone: "Asia/Shanghai"),
+                              consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 16))
+        let previousDay = Expense(amountCents: 100, categoryID: "food",
+                                  date: instant(2026, 11, 15, 23, 30, zone: "Asia/Shanghai"),
+                                  consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 15))
+
+        for zone in ["Asia/Shanghai", "Asia/Tokyo", "UTC"] {
+            let cal = calendarInZone(zone)
+            let days = LedgerStats.homeDays([previousDay, nextDay],
+                                            history: HistorySnapshot(), calendar: cal)
+            XCTAssertEqual(days.map(\.dayKey), ["2026-11-16", "2026-11-15"], "\(zone)")
+            XCTAssertEqual(days.map { cal.component(.weekday, from: $0.date) }, [2, 1],
+                           "\(zone): 组头星期必须与记录的消費日一致")
+        }
+    }
+
+    /// A day covered by the opening balance stays listed and is flagged as a
+    /// whole; the flag matches exactly the records the summaries exclude.
+    func testHomeDaysKeepCoveredRecordsAndFlagWholeCoveredDays() {
+        let history = HistorySnapshot(
+            openingBalance: OpeningBalance(amountCents: 5000, cutoffYear: 2026,
+                                           cutoffMonth: 11, cutoffDay: 15))
+        let expenses = [
+            Expense(amountCents: 100, categoryID: "food", date: exampleDate(2026, 11, 15, hour: 8),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 15)),
+            Expense(amountCents: 200, categoryID: "food", date: exampleDate(2026, 11, 16, hour: 8),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 16)),
+            Expense(amountCents: 300, categoryID: "food", date: exampleDate(2026, 11, 15, hour: 20),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 15)),
+        ]
+
+        let days = LedgerStats.homeDays(expenses, history: history)
+
+        XCTAssertEqual(days.map(\.dayKey), ["2026-11-16", "2026-11-15"])
+        XCTAssertEqual(days.map(\.isCovered), [false, true])
+        XCTAssertEqual(days[1].expenses.map(\.amountCents), [300, 100],
+                       "覆盖时段的记录照旧显示，只是组头标注、不计小计")
+        let flagged = days.filter(\.isCovered).flatMap(\.expenses).map(\.id)
+        let eligible = LedgerStats.eligibleExpenses(expenses, history: history).map(\.id)
+        XCTAssertEqual(Set(flagged), Set(expenses.map(\.id)).subtracting(eligible),
+                       "组头标注的覆盖范围必须与摘要排除的记录完全一致")
+    }
+
+    /// A legacy record without a stored day groups by its timestamp's day, and
+    /// a day whose midnight does not exist in the zone (a DST jump) still sorts
+    /// by its own recorded date and yields a header date on that same day.
+    func testHomeDaysHandleLegacyRecordsAndDaysWithoutMidnight() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2
+        cal.timeZone = TimeZone(identifier: "America/Asuncion")!
+        // In Asuncion 2023-10-01 starts at 01:00: midnight does not exist.
+        var legacy = Expense(amountCents: 100, categoryID: "food",
+                             date: cal.date(from: DateComponents(year: 2023, month: 9, day: 30, hour: 12))!)
+        // The init backfills a missing day with the device calendar, so clear it
+        // to model a genuine legacy record decoded without a stored day.
+        legacy.consumptionDay = nil
+        let jumpDay = Expense(amountCents: 200, categoryID: "food",
+                              date: cal.date(from: DateComponents(year: 2023, month: 10, day: 1, hour: 12))!,
+                              consumptionDay: ConsumptionDay(year: 2023, month: 10, day: 1))
+
+        let days = LedgerStats.homeDays([legacy, jumpDay], history: HistorySnapshot(), calendar: cal)
+
+        XCTAssertEqual(days.map(\.dayKey), ["2023-10-01", "2023-09-30"])
+        let header = cal.dateComponents([.year, .month, .day, .weekday], from: days[0].date)
+        XCTAssertEqual([header.year, header.month, header.day, header.weekday], [2023, 10, 1, 1],
+                       "组头日期必须落在记录的那一天（周日），即使该日没有午夜")
+    }
+
+    /// A day whose records overflow Int cents must not present a capped
+    /// subtotal: the header sum is nil, and the view shows the out-of-range
+    /// message instead while both records stay listed.
+    func testHomeDaySubtotalReportsOverflowInsteadOfCappedValue() {
+        let expenses = [
+            Expense(amountCents: Int.max - 1, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 8),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20)),
+            Expense(amountCents: 5, categoryID: "food", date: exampleDate(2026, 11, 20, hour: 9),
+                    consumptionDay: ConsumptionDay(year: 2026, month: 11, day: 20)),
+        ]
+
+        let day = LedgerStats.homeDays(expenses, history: HistorySnapshot())[0]
+
+        XCTAssertNil(LedgerStats.sumCents(day.expenses))
+        XCTAssertEqual(day.expenses.count, 2, "溢出的日期组照旧列出每一笔")
+    }
+}
+
 // MARK: - Issue 04: historical summaries and opening balance (example amounts only)
 
 private extension PayLedgerTests {

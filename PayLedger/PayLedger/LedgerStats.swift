@@ -264,6 +264,62 @@ enum LedgerStats {
         let days: [BillDay]
     }
 
+    /// One calendar day's records on the home screen.
+    struct HomeDay: Identifiable, Equatable {
+        var id: String { dayKey }
+        let dayKey: String
+        /// The recorded day, kept as components so the header label and the
+        /// ordering never depend on re-reading an instant in the current zone.
+        let day: ConsumptionDay
+        let date: Date
+        let expenses: [Expense]
+        /// True when the whole day falls inside the opening balance's covered
+        /// period (on or before its cutoff). Covered records stay in the ledger
+        /// but are excluded from every summary and bill, so the home header
+        /// labels the day instead of showing a subtotal.
+        let isCovered: Bool
+    }
+
+    /// Groups every ledger record by its recorded consumption day for the home
+    /// list: newest day first, records inside a day in reverse entry order.
+    /// Records keep their ledger position, so editing one never moves it inside
+    /// its day. Grouping uses the stored day, never the timestamp re-read in the
+    /// current zone, so a record cannot jump to another day group.
+    /// - Note: a day is covered as a whole or not at all, because coverage is
+    ///   decided by comparing whole calendar days with the cutoff.
+    static func homeDays(_ expenses: [Expense], history: HistorySnapshot) -> [HomeDay] {
+        homeDays(expenses, history: history, calendar: calendar)
+    }
+
+    /// Calendar-injectable form so a day whose midnight does not exist in the
+    /// zone (a DST jump) can be verified explicitly.
+    static func homeDays(_ expenses: [Expense], history: HistorySnapshot,
+                         calendar: Calendar) -> [HomeDay] {
+        var order: [String] = []
+        var byKey: [String: [Expense]] = [:]
+        var dayByKey: [String: ConsumptionDay] = [:]
+        for expense in expenses {
+            let day = consumptionDay(of: expense, calendar: calendar)
+            let key = String(format: "%04d-%02d-%02d", day.year, day.month, day.day)
+            if byKey[key] == nil {
+                order.append(key)
+                dayByKey[key] = day
+            }
+            byKey[key, default: []].append(expense)
+        }
+        let cutoff = history.openingBalance.map { ($0.cutoffYear, $0.cutoffMonth, $0.cutoffDay) }
+        return order.compactMap { key in
+            guard let rows = byKey[key], let day = dayByKey[key] else { return nil }
+            return HomeDay(dayKey: key, day: day,
+                           date: day.date(in: calendar) ?? calendar.startOfDay(for: rows[0].date),
+                           expenses: Array(rows.reversed()),
+                           isCovered: cutoff.map { day.tuple <= $0 } ?? false)
+        }
+        // Order by the stored components rather than by instants: a day whose
+        // midnight does not exist in this zone must still sort by its own date.
+        .sorted { $0.day.tuple > $1.day.tuple }
+    }
+
     /// Groups the week's records by primary category in ledger order of first
     /// appearance. The detail rows within each group are in reverse entry order.
     static func weekCategoryGroups(_ expenses: [Expense], history: HistorySnapshot,
